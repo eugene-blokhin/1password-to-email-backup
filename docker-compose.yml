@@ -1,0 +1,6 @@
+services:
+  backup:
+    build: .
+    image: 1password-backup-job
+    env_file: .env
+    restart: "no"
