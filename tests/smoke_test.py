@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""End-to-end smoke test that runs without network or a real 1Password account.
+"""End-to-end smoke test that runs without network, a 1Password account, or the
+real SDK installed.
 
-It stubs the `op` CLI and the SMTP layer, then checks that backup.py
-exports items + documents, builds a tarball, encrypts it (and that the
-decrypt command from the email restores it), splits large archives and
-composes the notification emails.
+It stubs the 1Password SDK and the SMTP layer, then checks that backup.py
+exports items + documents, builds a tarball, encrypts it (and that the decrypt
+command from the email restores it), splits large archives and composes the
+notification emails.
 
 Run with:  python3 tests/smoke_test.py
 """
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import types
 from email.message import EmailMessage
@@ -23,46 +26,124 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 BACKUP_PY = HERE.parent / "backup.py"
 
-FAKE_OP = """#!/usr/bin/env python3
-import json, sys, os
 
-def out(payload):
-    sys.stdout.write(json.dumps(payload))
-    sys.exit(0)
+# --------------------------------------------------------------- fake SDK ----
 
-args = sys.argv[1:]
+class FakeOverview:
+    def __init__(self, item_id: str, title: str):
+        self.id = item_id
+        self._data = {"id": item_id, "title": title, "category": "Login"}
 
-if args[:2] == ["vault", "list"]:
-    out([{"id": "V1", "name": "Personal"}, {"id": "V2", "name": "Work Stuff"}])
+    def model_dump(self, by_alias=True, mode="json"):
+        return self._data
 
-if args[:2] == ["item", "list"]:
-    vault = args[args.index("--vault") + 1]
-    if vault == "V1":
-        out([
-            {"id": "I1", "category": "LOGIN", "title": "Example login"},
-            {"id": "I2", "category": "DOCUMENT", "title": "My document"},
-        ])
-    out([])
 
-if args[:2] == ["item", "get"]:
-    item_id = args[2]
-    if item_id == "I1":
-        out({"id": "I1", "category": "LOGIN", "title": "Example login",
-             "files": [{"id": "F1", "name": "attachment.pdf"}]})
-    out({"id": "I2", "category": "DOCUMENT", "title": "My document", "files": []})
+class FakeFileAttr:
+    def __init__(self, file_id: str, name: str, size: int):
+        self.id = file_id
+        self.name = name
+        self.size = size
 
-if args[:2] == ["document", "get"]:
-    path = args[args.index("--out-file") + 1]
-    with open(path, "wb") as fh:
-        fh.write(b"%PDF-1.4 fake document for " + args[2].encode())
-    sys.exit(0)
 
-sys.stderr.write("fake op: unhandled args %r" % (args,))
-sys.exit(1)
-"""
+class FakeItemFile:
+    def __init__(self, attr: FakeFileAttr):
+        self.attributes = attr
+
+
+class FakeItem:
+    def __init__(self, data, vault_id, document=None, files=None):
+        self._data = data
+        self.id = data["id"]
+        self.title = data["title"]
+        self.vault_id = vault_id
+        self.document = document
+        self.files = files or []
+
+    def model_dump(self, by_alias=True, mode="json"):
+        return self._data
+
+
+class FakeVault:
+    def __init__(self, vault_id: str, title: str):
+        self.id = vault_id
+        self.title = title
+
+
+class FakeResponse:
+    def __init__(self, content=None, error=None):
+        self.content = content
+        self.error = error
+
+
+class FakeFiles:
+    async def read(self, vault_id, item_id, attr):
+        return b"%PDF-1.4 fake document for " + attr.id.encode()
+
+
+class FakeItems:
+    def __init__(self, vaults):
+        self._vaults = vaults
+        self.files = FakeFiles()
+
+    async def list(self, vault_id):
+        return [FakeOverview(i["id"], i["title"])
+                for i in self._vaults.get(vault_id, {}).get("overviews", [])]
+
+    async def get_all(self, vault_id, item_ids):
+        by_id = self._vaults.get(vault_id, {}).get("items", {})
+        return types.SimpleNamespace(
+            individual_responses=[FakeResponse(content=by_id[i]) for i in item_ids if i in by_id]
+        )
+
+    async def get(self, vault_id, item_id):
+        return self._vaults[vault_id]["items"][item_id]
+
+
+class FakeVaults:
+    def __init__(self, vaults):
+        self._vaults = vaults
+
+    async def list(self):
+        return self._vaults
+
+
+def build_fake_sdk():
+    vault1, vault2 = "V1", "V2"
+    item1 = FakeItem(
+        {"id": "I1", "title": "Example login", "vaultId": vault1,
+         "category": "Login", "fields": [], "sections": []},
+        vault1,
+        files=[FakeItemFile(FakeFileAttr("F1", "attachment.pdf", 10))],
+    )
+    item2 = FakeItem(
+        {"id": "I2", "title": "My document", "vaultId": vault1,
+         "category": "Document", "fields": [], "sections": []},
+        vault1,
+        document=FakeFileAttr("D1", "My document", 20),
+    )
+
+    class FakeClient:
+        def __init__(self):
+            self.vaults = FakeVaults([FakeVault(vault1, "Personal"), FakeVault(vault2, "Work Stuff")])
+            self.items = FakeItems({
+                vault1: {"overviews": [
+                    {"id": "I1", "title": "Example login"},
+                    {"id": "I2", "title": "My document"},
+                ], "items": {"I1": item1, "I2": item2}},
+                vault2: {"overviews": [], "items": {}},
+            })
+
+        @staticmethod
+        async def authenticate(auth, integration_name, integration_version):
+            return FakeClient()
+
+    module = types.ModuleType("onepassword")
+    module.Client = FakeClient
+    return module
 
 
 def load_backup():
+    sys.modules["onepassword"] = build_fake_sdk()
     spec = importlib.util.spec_from_file_location("backup", BACKUP_PY)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -71,12 +152,6 @@ def load_backup():
 
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="op-backup-test-"))
-    fakebin = tmp / "bin"
-    fakebin.mkdir()
-    fake = fakebin / "op"
-    fake.write_text(FAKE_OP)
-    fake.chmod(0o755)
-    os.environ["PATH"] = f"{fakebin}{os.pathsep}{os.environ['PATH']}"
     os.environ["BACKUP_PASSPHRASE"] = "smoke-test-passphrase"
 
     backup = load_backup()
@@ -84,17 +159,21 @@ def main() -> int:
     # --- export ------------------------------------------------------------
     export_dir = tmp / "export"
     export_dir.mkdir()
-    summary = backup.export(export_dir)
+    import onepassword
+    client = asyncio.run(
+        onepassword.Client.authenticate(auth="x", integration_name="t", integration_version="v")
+    )
+    summary = asyncio.run(backup.export(client, export_dir))
+
     assert summary["item_count"] == 2, summary
     assert summary["document_count"] == 2, summary
     assert (export_dir / "vaults" / "Personal-V1" / "items" / "I1.json").is_file()
-    docs = list((export_dir / "vaults" / "Personal-V1" / "documents").iterdir())
-    assert {"F1-attachment.pdf", "I2-My_document"} <= {p.name for p in docs}, docs
+    docs = {p.name for p in (export_dir / "vaults" / "Personal-V1" / "documents").iterdir()}
+    assert {"F1-attachment.pdf", "D1-My_document"} <= docs, docs
+    assert json.loads((export_dir / "vaults" / "Personal-V1" / "items" / "I1.json").read_text())["id"] == "I1"
     print("export: OK (%d items, %d docs)" % (summary["item_count"], summary["document_count"]))
 
     # --- tar + encrypt + decrypt round trip --------------------------------
-    import tarfile
-
     tarball = tmp / "backup.tar.gz"
     with tarfile.open(tarball, "w:gz") as tar:
         tar.add(export_dir, arcname=".")

@@ -1,6 +1,6 @@
 # 1password-backup-job
 
-A tiny container that:
+A small container that:
 
 1. exports every item (and attached file/document) from all 1Password vaults a
    service account can read,
@@ -11,16 +11,32 @@ A tiny container that:
 It is meant to be run on a schedule (cron, Kubernetes `CronJob`, …). It performs
 one run and exits.
 
+It uses the [official 1Password **Python SDK**](https://www.1password.dev/sdks/languages/python.md)
+in-process (batched `items.get_all` + concurrent calls) rather than spawning the
+`op` CLI once per item, so it scales to large vaults. The SDK needs glibc, so the
+image is based on `python:3.12-slim` (~200 MB) instead of Alpine.
+
 ## How it works
 
 ```
-op (service account)  ->  export/*.json + documents  ->  backup.tar.gz
+1Password Python SDK (service account)  ->  export/*.json + documents  ->  backup.tar.gz
    ->  openssl enc -aes-256-cbc -pbkdf2  ->  1password-backup-<ts>.tar.gz.enc
    ->  Gmail SMTP (one email per part)
 ```
 
 The archive is split into several emails automatically if it exceeds the
 attachment size limit (default 15 MiB per part), so large vaults still work.
+
+## Limitations
+
+- **Service accounts can't read the built-in Personal / Private / Employee or
+  default Shared vault** — that is a 1Password restriction, not a bug. Move the
+  items you care about into a regular (user-created) vault the service account
+  can read.
+- The SDK can't read a single file larger than **50 MB**; such files are skipped
+  with a warning (the item metadata is still captured).
+- The export is 1Password's own item JSON. It is not a `.1pux` file — the CLI
+  and SDK cannot produce `.1pux` (only the desktop app can).
 
 ## Configuration
 
@@ -39,6 +55,8 @@ All configuration is via environment variables.
 | `SMTP_PORT`               |    no    | `587`                      | `587` = STARTTLS, `465` = implicit TLS.                           |
 | `PBKDF2_ITERATIONS`       |    no    | `600000`                   | PBKDF2 iteration count.                                           |
 | `MAX_ATTACHMENT_BYTES`    |    no    | `15728640`                 | Max size of each email attachment before splitting.               |
+| `EXPORT_CONCURRENCY`      |    no    | `8`                        | Parallel item/file fetches from 1Password.                        |
+| `GET_ALL_CHUNK`           |    no    | `50`                       | How many item IDs to fetch per batched call.                      |
 
 ## Setup
 
@@ -81,10 +99,10 @@ docker build -t 1password-backup-job .
 docker run --rm --env-file .env 1password-backup-job
 ```
 
-To pin the 1Password CLI version at build time:
+To pin the 1Password SDK version at build time:
 
 ```sh
-docker build --build-arg OP_VERSION=v2.30.3 -t 1password-backup-job .
+docker build --build-arg ONEPASSWORD_SDK_VERSION=0.4.0 -t 1password-backup-job .
 ```
 
 ## Schedule it
